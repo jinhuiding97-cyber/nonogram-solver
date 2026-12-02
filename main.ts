@@ -57,6 +57,7 @@ let nodes = 0; // search nodes visited (diagnostics)
 const DEBUG = 0;
 const PROBE = 1;
 const PROBE_DEPTH = Infinity;
+const LINE_BRANCH_MAX = Number(process.env.LBM ?? 64);
 
 class Line {
   constructor(clue, n, isRow, idx) {
@@ -72,6 +73,8 @@ class Line {
     this.filledBefore = new Int32Array(n + 1);
     this.fillMark = new Int32Array(n + 1);
     this.canEmpty = new Uint8Array(n);
+    this.cnt = new Float64Array((this.k + 1) * (n + 1));
+    this.placements = 0;
     this.forcedPos = new Int32Array(n);
     this.forcedVal = new Int8Array(n);
     this.forcedCount = 0;
@@ -131,6 +134,25 @@ export class Solver {
       }
     }
     if (fwd[k * W1 + n] !== 1) return false;
+    // Counting DP: same transitions, capped counts -> total placements.
+    const cnt = line.cnt;
+    cnt.fill(0);
+    for (let i = 0; i <= n; i++) cnt[i] = noFilled(0, i) ? 1 : 0;
+    for (let j = 1; j <= k; j++) {
+      const len = clue[j - 1];
+      const rowJ = j * W1;
+      const rowPrev = (j - 1) * W1;
+      for (let i = 1; i <= n; i++) {
+        let c = cells[i - 1] !== 1 ? cnt[rowJ + i - 1] : 0;
+        const s = i - len;
+        if (s >= 0 && noEmpty(s, i)) {
+          if (j === 1) c += cnt[s];
+          else if (s >= 1 && cells[s - 1] !== 1) c += cnt[rowPrev + s - 1];
+        }
+        cnt[rowJ + i] = c > 1e9 ? 1e9 : c;
+      }
+    }
+    line.placements = cnt[k * W1 + n];
     // bwd[j * W2 + i]: blocks j..k-1 fit in [i, n).
     const W2 = n + 2;
     const bwd = line.bwd;
@@ -328,7 +350,11 @@ export class Solver {
       if (ps === 'solved') return grid;
       if (work > workLimit || work > attemptLimit) return null;
     }
-    // Branch: first unknown cell of the line with the fewest unknowns.
+    // Branch: if some line has few consistent placements left, branch on
+    // the whole line (each placement fixes the line at once); otherwise
+    // branch on the first unknown cell of the most constrained line.
+    let branchLine = null;
+    let branchCount = Infinity;
     let bestCell = -1;
     let bestCount = Infinity;
     for (let li = 0; li < this.lines.length; li++) {
@@ -341,12 +367,35 @@ export class Solver {
           if (first < 0) first = this.cellIndex(line, i);
         }
       }
-      if (n > 0 && n < bestCount) {
+      if (n === 0) continue;
+      if (line.placements >= 2 && line.placements < branchCount) {
+        branchCount = line.placements;
+        branchLine = line;
+      }
+      if (n < bestCount) {
         bestCount = n;
         bestCell = first;
       }
     }
-    if (bestCell === -1) return grid; // fully assigned and consistent
+    if (bestCell === -1 && branchLine === null) return grid; // fully assigned
+    if (branchLine !== null && branchCount <= LINE_BRANCH_MAX) {
+      const pats = this.genPlacements(branchLine, grid, LINE_BRANCH_MAX + 1);
+      if (pats.length === 0) return null;
+      if (pats.length <= LINE_BRANCH_MAX) {
+        const seeds = [];
+        for (let i = 0; i < branchLine.n; i++) seeds.push(this.crossLine(branchLine, i));
+        seeds.push(branchLine.isRow ? branchLine.idx : this.H + branchLine.idx);
+        for (const pat of pats) {
+          const g2 = grid.slice();
+          for (let i = 0; i < branchLine.n; i++) g2[this.cellIndex(branchLine, i)] = pat[i];
+          const r = this.search(g2, seeds, depth + 1);
+          if (r !== null) return r;
+          if (work > workLimit || work > attemptLimit) return null;
+        }
+        return null;
+      }
+    }
+    if (bestCell === -1) return grid;
     const rowLi = (bestCell / this.W) | 0;
     const colLi = this.H + (bestCell % this.W);
     for (const v of [1, 0]) {
@@ -357,6 +406,51 @@ export class Solver {
       if (work > workLimit || work > attemptLimit) return null;
     }
     return null;
+  }
+
+  // Generate up to `cap` placements of a line consistent with the grid,
+  // as full 0/1 patterns, guided by the line's fwd/bwd tables (refreshed
+  // by a solveLine call first). Returns an array of Int8Array patterns.
+  genPlacements(line, grid, cap) {
+    if (!this.solveLine(line, grid)) return [];
+    const { clue, n, k } = line;
+    const cells = line.cells;
+    const W1 = n + 1;
+    const W2 = n + 2;
+    const fwd = line.fwd;
+    const bwd = line.bwd;
+    const out = [];
+    const pat = new Int8Array(n);
+    const rec = (j, pos) => {
+      if (out.length >= cap) return;
+      if (j === k) {
+        // The last block's `right` check (bwd[k][e] = noFilled(e, n))
+        // already validated the separator cell and the whole tail.
+        out.push(Int8Array.from(pat));
+        return;
+      }
+      const len = clue[j];
+      for (let s = pos; s + len <= n; s++) {
+        // gap [pos, s) must contain no filled cell
+        let gapOk = true;
+        for (let x = pos; x < s; x++) if (cells[x] === 1) { gapOk = false; break; }
+        if (!gapOk) break; // a filled cell further right only worsens
+        let fit = true;
+        for (let x = s; x < s + len; x++) if (cells[x] === 0) { fit = false; break; }
+        if (!fit) continue;
+        const left = j === 0 ? fwd[s] === 1 : s >= 1 && cells[s - 1] !== 1 && fwd[j * W1 + s - 1] === 1;
+        if (!left) continue;
+        const e = s + len;
+        const right = j === k - 1 ? bwd[k * W2 + e] === 1 : e < n && cells[e] !== 1 && bwd[(j + 1) * W2 + e + 1] === 1;
+        if (!right) continue;
+        for (let x = s; x < e; x++) pat[x] = 1;
+        rec(j + 1, e + 1);
+        for (let x = s; x < e; x++) pat[x] = 0;
+        if (out.length >= cap) return;
+      }
+    };
+    rec(0, 0);
+    return out;
   }
 
   solve(budget) {
@@ -390,7 +484,7 @@ export class Solver {
 function budgetFor(cells) {
   if (cells <= 900) return 150_000_000;
   if (cells <= 2500) return 400_000_000;
-  return 120_000_000;
+  return 90_000_000;
 }
 
 // Solve cheapest first: bank the easy instances before spending work on
