@@ -1,19 +1,25 @@
-// Nonogram solver v3 — hybrid engine. Deterministic: no clock and no
+// Nonogram solver v4 — hybrid engine. Deterministic: no clock and no
 // randomness anywhere; every cutoff is a work count (line-solve work,
 // SAT conflicts, SAT propagations), so repeated runs are byte-identical.
 //
-// Small and mid instances (<= 2500 cells) use the v2 engine: exact line
-// solving by boolean block DP, queue propagation, probing with consensus,
-// and DFS branching on whole lines / most-constrained cells.
+// Small instances (<= 900 cells) use the v2 engine: exact line solving
+// by boolean block DP, queue propagation, probing with consensus, and
+// DFS branching on whole lines / most-constrained cells.
 //
-// Big instances (> 2500 cells) use a CDCL SAT solver (watched literals,
-// VSIDS, 1-UIP learning with LBD and clause minimisation, phase saving,
-// Luby + LBD restarts) over a DP-circuit encoding of every line: boolean
-// F/B reachability vars mirroring the line DP, unit propagation on which
-// is exactly line arc consistency. A shared deterministic propagation
-// budget covers all big instances, cheapest first; an instance whose
-// budget runs out is answered with the v2 propagation partial grid
-// (unknowns left empty), which is always format-valid.
+// Mid (901..2500 cells) and big (> 2500 cells) instances use a CDCL SAT
+// solver (watched literals, VSIDS, 1-UIP learning with LBD and learnt-
+// clause minimisation, phase saving, Luby + LBD restarts) over a
+// DP-circuit encoding of every line: boolean F/B reachability vars
+// mirroring the line DP, unit propagation on which is exactly line arc
+// consistency. Mids run sequentially with full minimisation under a
+// small shared propagation pool. Big instances run with bounded
+// minimisation: the smallest first runs solo up to a propagation cap,
+// then all unsolved big solvers interleave in Luby-segment round-robin
+// under one shared propagation pool (segment-stepping follows each
+// solver's one-shot trajectory exactly, so scheduling never perturbs a
+// search). An instance still unsolved when its pool runs out is
+// answered with the v2 propagation partial grid (unknowns left empty),
+// which is always format-valid.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -615,7 +621,7 @@ const HDR_SIZE_MASK = 0xfffff;
 const HDR_LEARNT = 1 << 20;
 const HDR_REMOVED = 1 << 21;
 
-export class SatSolver2 {
+export class SatSolver4 {
   constructor() {
     this.nVars = 0;
     this.ok = true;
@@ -654,10 +660,16 @@ export class SatSolver2 {
     this.propagations = 0;
     this.restarts = 0;
     this.watchVisits = 0;
+    this.lubyI = 1;
+    this.stepStarted = false;
     this.varDecay = 0.95;
     this.lbdRestartFactor = 1.25;
     this.propBudget = Infinity;
+    this.useMinimise = true;
+    this.minCap = Infinity; // max litRedundant stack pushes per learnt clause
+    this.minLeft = 0;
     this.lbdRecent = [];
+    this.lbdRecentPos = 0;
     this.lbdRecentSum = 0;
     this.lbdGlobalSum = 0;
     this.restartWanted = false;
@@ -911,7 +923,8 @@ export class SatSolver2 {
     const reason = this.reason;
     const curLevel = this.trailLim.length;
     let confl = -1;
-    while (this.qhead < this.trailSize) {
+    let ts = this.trailSize;
+    while (this.qhead < ts) {
       const p = trail[this.qhead++];
       this.propagations++;
       const falseLit = p ^ 1;
@@ -959,17 +972,18 @@ export class SatSolver2 {
           assigns[v] = 1 ^ (first & 1);
           level[v] = curLevel;
           reason[v] = cr;
-          trail[this.trailSize++] = first;
+          trail[ts++] = first;
           prev = nd; nd = next; continue;
         }
         // conflict
         confl = cr;
-        this.qhead = this.trailSize;
+        this.qhead = ts;
         nd = -1;
         break;
       }
       if (confl !== -1) break;
     }
+    this.trailSize = ts;
     return confl;
   }
 
@@ -978,6 +992,7 @@ export class SatSolver2 {
     let stack = this.redundantStack;
     let sp = 0;
     stack[sp++] = lit;
+    if (--this.minLeft < 0) return false;
     const top = this.touched.length;
     while (sp > 0) {
       const v = stack[--sp] >> 1;
@@ -998,6 +1013,11 @@ export class SatSolver2 {
               stack = ns;
             }
             stack[sp++] = l;
+            if (--this.minLeft < 0) {
+              for (let j = top; j < this.touched.length; j++) this.seen[this.touched[j]] = 0;
+              this.touched.length = top;
+              return false;
+            }
           } else {
             for (let j = top; j < this.touched.length; j++) this.seen[this.touched[j]] = 0;
             this.touched.length = top;
@@ -1063,14 +1083,18 @@ export class SatSolver2 {
       if (this.levelStamp[lv] !== this.stamp) { this.levelStamp[lv] = this.stamp; lbd++; }
     }
     // minimisation
-    let absLevels = 0;
-    for (let i = 1; i < outLen; i++) absLevels |= this.abstractLevel(out[i] >> 1);
-    let w = 1;
-    for (let i = 1; i < outLen; i++) {
-      const l = out[i];
-      if (this.reason[l >> 1] === -1 || !this.litRedundant(l, absLevels)) out[w++] = l;
+    if (this.useMinimise) {
+      this.minLeft = this.minCap;
+      let absLevels = 0;
+      for (let i = 1; i < outLen; i++) absLevels |= this.abstractLevel(out[i] >> 1);
+      let w = 1;
+      for (let i = 1; i < outLen; i++) {
+        const l = out[i];
+        if (this.minLeft < 0) { out[w++] = l; continue; }
+        if (this.reason[l >> 1] === -1 || !this.litRedundant(l, absLevels)) out[w++] = l;
+      }
+      outLen = w;
     }
-    outLen = w;
     for (const v of this.touched) this.seen[v] = 0;
     this.touched.length = 0;
     let bt = 0;
@@ -1118,9 +1142,11 @@ export class SatSolver2 {
         if (this.trailLim.length === 0) return 'unsat';
         const { len, btLevel, lbd } = this.analyze(confl);
         this.lbdGlobalSum += lbd;
-        this.lbdRecent.push(lbd);
+        if (this.lbdRecent.length === 100) this.lbdRecentSum -= this.lbdRecent[this.lbdRecentPos];
+        else this.lbdRecent.push(0);
+        this.lbdRecent[this.lbdRecentPos] = lbd;
+        this.lbdRecentPos = (this.lbdRecentPos + 1) % 100;
         this.lbdRecentSum += lbd;
-        if (this.lbdRecent.length > 100) this.lbdRecentSum -= this.lbdRecent.shift();
         if (this.lbdRecent.length === 100 &&
             this.lbdRecentSum / 100 > (this.lbdGlobalSum / this.conflicts) * this.lbdRestartFactor) {
           this.restartWanted = true;
@@ -1152,6 +1178,30 @@ export class SatSolver2 {
     }
   }
 
+  // Segment-stepped solve: run exactly one Luby segment of the same
+  // search solve() would run. All cross-segment state (Luby index, learnt
+  // DB, VSIDS activities) persists, so a solver advanced segment by
+  // segment follows exactly its one-shot trajectory; a driver may
+  // interleave several solvers without perturbing any of them. Pool
+  // accounting is the caller's job, done between segments (a segment may
+  // overshoot a soft budget by its own length, as solve() does).
+  solveSegment(conflictBudget) {
+    this.propBudget = Infinity;
+    if (!this.ok) return { status: 'unsat', conflicts: 0 };
+    if (!this.stepStarted) {
+      this.stepStarted = true;
+      if (this.propagate() !== -1) return { status: 'unsat', conflicts: 0 };
+    }
+    this.restartWanted = false;
+    this.lbdRecent = [];
+    this.lbdRecentPos = 0;
+    this.lbdRecentSum = 0;
+    const r = this.search(luby(this.lubyI++) * 100);
+    if (r !== 'unknown') return { status: r, conflicts: this.conflicts };
+    this.restarts++;
+    return { status: 'unknown', conflicts: this.conflicts };
+  }
+
   solve(conflictBudget, propBudget = Infinity) {
     this.propBudget = propBudget;
     if (!this.ok) return { status: 'unsat', conflicts: 0 };
@@ -1160,6 +1210,7 @@ export class SatSolver2 {
     for (;;) {
       this.restartWanted = false;
       this.lbdRecent = [];
+      this.lbdRecentPos = 0;
       this.lbdRecentSum = 0;
       const r = this.search(luby(lubyI++) * 100);
       if (r !== 'unknown') return { status: r, conflicts: this.conflicts };
@@ -1183,8 +1234,8 @@ function luby(i) {
   return 1 << seq;
 }
 
-// Encode a whole puzzle with the DP circuit into a SatSolver2.
-export function encodePuzzleDP2(solver, puzzle, opts = {}) {
+// Encode a whole puzzle with the DP circuit into a SatSolver3.
+export function encodePuzzleDP4(solver, puzzle, opts = {}) {
   const { width: W, height: H, rows, cols } = puzzle;
   const useBRows = opts.useBRows !== undefined ? opts.useBRows : opts.useB !== false;
   const useBCols = opts.useBCols !== undefined ? opts.useBCols : opts.useB !== false;
@@ -1205,7 +1256,7 @@ export function encodePuzzleDP2(solver, puzzle, opts = {}) {
 }
 
 
-// ---------- v3 driver ----------
+// ---------- v4 driver ----------
 
 // Propagation-only partial grid from the v2 engine (format-valid fallback
 // for a big instance whose SAT budget ran out).
@@ -1219,50 +1270,150 @@ function partialGridV2(puzzle) {
   return grid;
 }
 
-// Work budget per small/mid instance (v2 engine), by cell count — the same
-// budgets v2 used for these tiers.
+// Work budget per small instance (v2 engine). Only the small tier uses
+// the v2 engine in v4: its rare hard instance can burn its whole budget
+// (~7 s at this cap), so the cap stays at the v2 small-tier value.
 function budgetForSmall(cells) {
-  if (cells <= 900) return 150_000_000;
-  return 400_000_000;
+  return 150_000_000;
 }
 
-// Big-tier CDCL budget: one shared propagation pool for all big instances,
-// spent cheapest-first; each instance may use everything that is left (an
-// easy instance stops at its solution and leaves the rest to the harder
-// ones). Propagations are the budget unit because their wall-time cost is
-// nearly constant (~3.9M/s locally in pure propagation, ~3.0M/s including
-// conflict analysis), unlike conflicts, whose cost varies with cascade
-// length. Measured cost to solve the practice big instances with this
-// solver: i009 34M, i008 79M, i007 100M propagations; i010 far beyond.
-const BIG_PROP_POOL = 100_000_000;
-const BIG_CONFLICT_HARD = 4_000_000; // safety ceiling; the prop cap binds first
+// Mid tier (901..2500 cells): the v2 engine has an unbounded tail here
+// (one corpus instance burned 400M work / ~18 s and still failed), while
+// the CDCL solver with full minimisation solves every corpus mid in
+// 0.7M-9.2M propagations. Mids therefore run CDCL, sequentially, under
+// one shared propagation pool; unsolved mids fall back to the v2
+// propagation partial grid.
+const MID_PROP_POOL = 40_000_000;
+const MID_CONFLICT_HARD = 1_000_000;
+
+// Big-tier CDCL configuration (from the v4 research corpus: 12 big puzzles
+// x {full minimisation, minCap 100, minCap 30}; see the v4 report):
+// Big-tier configuration: learnt-clause minimisation bounded to
+// 30 litRedundant pushes per clause (minCap = 30),
+// VSIDS decay 0.80 — the aggregate winner of the v4 research
+// corpus (see report).
+// The big instances are solved by interleaved round-robin: every live
+// solver runs one Luby search segment in turn (segment-stepping follows
+// each solver's one-shot trajectory exactly), so the cheapest instance
+// finishes first wherever it sits in the size order, and no single
+// expensive instance can starve the others. All budgets are
+// deterministic work counts (propagations), never the clock.
+const BIG_PROP_POOL = 138000000;
+const BIG_CONFLICT_HARD = 4_000_000; // safety ceiling; the prop pool binds first
 
 const jobs = readdirSync(I)
   .sort()
   .map((id) => ({ id, puzzle: readPuzzle(readFileSync(join(I, id, 'puzzle.txt'), 'utf8')) }));
 jobs.sort((a, b) => a.puzzle.width * a.puzzle.height - b.puzzle.width * b.puzzle.height);
-let propPool = BIG_PROP_POOL;
+
+// Pass 1: small instances with the v2 engine; collect mid and big ones.
+const midJobs = [];
+const bigJobs = [];
+const outGrids = new Map();
 for (const { id, puzzle } of jobs) {
   const cells = puzzle.width * puzzle.height;
-  let grid;
-  if (cells <= 2500) {
-    grid = new Solver(puzzle).solve(budgetForSmall(cells));
-  } else if (propPool >= 2_000_000) {
-    const solver = new SatSolver2();
-    solver.varDecay = 0.80;
-    const cellVars = encodePuzzleDP2(solver, puzzle);
-    const res = solver.solve(BIG_CONFLICT_HARD, propPool);
-    propPool -= solver.propagations;
-    if (propPool < 0) propPool = 0;
-    if (res.status === 'sat') {
-      grid = new Int8Array(cells);
-      for (let i = 0; i < cells; i++) grid[i] = solver.assigns[cellVars[i]] === 1 ? 1 : 0;
-    } else {
-      grid = partialGridV2(puzzle);
-    }
+  if (cells <= 900) {
+    outGrids.set(id, new Solver(puzzle).solve(budgetForSmall(cells)));
+  } else if (cells <= 2500) {
+    midJobs.push({ id, puzzle, cells });
   } else {
-    grid = partialGridV2(puzzle);
+    bigJobs.push({ id, puzzle, cells });
   }
+}
+
+// Pass 1.5: mid instances with the CDCL solver (full minimisation).
+let midPool = MID_PROP_POOL;
+for (const mj of midJobs) {
+  let grid = null;
+  if (midPool > 0) {
+    const solver = new SatSolver4();
+    solver.varDecay = 0.80;
+    const cellVars = encodePuzzleDP4(solver, mj.puzzle);
+    const res = solver.solve(MID_CONFLICT_HARD, midPool);
+    midPool -= solver.propagations;
+    if (midPool < 0) midPool = 0;
+    if (res.status === 'sat') {
+      grid = new Int8Array(mj.cells);
+      for (let i = 0; i < mj.cells; i++) grid[i] = solver.assigns[cellVars[i]] === 1 ? 1 : 0;
+    }
+  }
+  outGrids.set(mj.id, grid !== null ? grid : partialGridV2(mj.puzzle));
+}
+
+// Pass 2: interleaved CDCL on the big instances.
+for (const bj of bigJobs) {
+  bj.solver = new SatSolver4();
+  bj.solver.varDecay = 0.80;
+    bj.solver.minCap = 30;
+  bj.cellVars = encodePuzzleDP4(bj.solver, bj.puzzle);
+  bj.done = false;
+  bj.solved = false;
+}
+let poolLeft = BIG_PROP_POOL;
+// Phase S (solo): the smallest big instance first runs alone up to
+// SOLO_CAP of its own propagations. A set whose cheapest instance is
+// also its smallest (the common case in the research corpus) banks that
+// solve before the round-robin shares the pool; a smallest instance
+// that does not finish keeps its solver state and simply joins the
+// round-robin with the others.
+const SOLO_CAP = 60_000_000;
+if (bigJobs.length > 0) {
+  const bj = bigJobs[0];
+  while (!bj.done && bj.solver.propagations < SOLO_CAP && poolLeft > 0) {
+    const before = bj.solver.propagations;
+    const res = bj.solver.solveSegment(BIG_CONFLICT_HARD);
+    poolLeft -= bj.solver.propagations - before;
+    if (res.status === 'sat') {
+      bj.done = true;
+      bj.solved = true;
+      const grid = new Int8Array(bj.cells);
+      for (let i = 0; i < bj.cells; i++) grid[i] = bj.solver.assigns[bj.cellVars[i]] === 1 ? 1 : 0;
+      bj.grid = grid;
+    } else if (res.status === 'unsat' || bj.solver.conflicts >= BIG_CONFLICT_HARD ||
+               bj.solver.propagations - before === 0) {
+      bj.done = true;
+    }
+  }
+}
+// Phase R (round-robin): every still-unsolved big solver runs one Luby
+// segment in turn under the remaining pool.
+let alive = 0;
+for (const bj of bigJobs) if (!bj.done) alive++;
+while (alive > 0 && poolLeft > 0) {
+  for (const bj of bigJobs) {
+    if (bj.done) continue;
+    const before = bj.solver.propagations;
+    // One Luby segment per solver per round: segment-stepping preserves
+    // each solver's one-shot trajectory exactly, so the round-robin only
+    // decides WHO spends the shared pool first, never HOW a solver
+    // searches. A segment may overshoot the pool by its own length.
+    const res = bj.solver.solveSegment(BIG_CONFLICT_HARD);
+    poolLeft -= bj.solver.propagations - before;
+    if (res.status === 'sat') {
+      bj.done = true;
+      bj.solved = true;
+      alive--;
+      const grid = new Int8Array(bj.cells);
+      for (let i = 0; i < bj.cells; i++) grid[i] = bj.solver.assigns[bj.cellVars[i]] === 1 ? 1 : 0;
+      bj.grid = grid;
+    } else if (res.status === 'unsat' || bj.solver.conflicts >= BIG_CONFLICT_HARD ||
+               bj.solver.propagations - before === 0) {
+      // 'unsat' cannot happen for a planted puzzle; the conflict ceiling
+      // mirrors solve()'s stop; a zero-progress return would loop
+      // forever, so treat it as done (defensive).
+      bj.done = true;
+      alive--;
+    }
+    if (poolLeft <= 0) break;
+  }
+}
+for (const bj of bigJobs) {
+  outGrids.set(bj.id, bj.solved ? bj.grid : partialGridV2(bj.puzzle));
+}
+
+// Emit outputs in the original job order.
+for (const { id, puzzle } of jobs) {
+  const grid = outGrids.get(id);
   const rows = [];
   for (let r = 0; r < puzzle.height; r++) {
     let s = '';
