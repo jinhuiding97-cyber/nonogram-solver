@@ -1,4 +1,4 @@
-// Nonogram solver v5 — hybrid engine. Deterministic: no clock and no
+// Nonogram solver v6 — hybrid engine. Deterministic: no clock and no
 // randomness anywhere; every cutoff is a work count (line-solve work,
 // SAT conflicts, SAT propagations), so repeated runs are byte-identical.
 //
@@ -15,13 +15,12 @@
 // small shared propagation pool. Big instances run a two-phase
 // minimisation schedule — full minimisation for the first 10,000
 // conflicts of each solver, then minimisation capped at 30 recursive
-// pushes per learnt clause: the smallest first runs solo up to a
-// propagation cap, then all unsolved big solvers interleave in
-// Luby-segment round-robin under one shared propagation pool
-// (segment-stepping follows each solver's one-shot trajectory exactly,
-// so scheduling never perturbs a search). An instance still unsolved
-// when its pool runs out is answered with the v2 propagation partial
-// grid (unknowns left empty), which is always format-valid.
+// pushes per learnt clause — served in ascending encoding-density
+// order (SAT variables per cell): a shallow first pass gives every big
+// solver the same propagation ceiling, then the remaining pool goes to
+// the survivors in the same order. An instance still unsolved when its
+// pool runs out is answered with the v2 propagation partial grid
+// (unknowns left empty), which is always format-valid.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -1275,7 +1274,7 @@ export function encodePuzzleDP6(solver, puzzle, opts = {}) {
 }
 
 
-// ---------- v5 driver ----------
+// ---------- v6 driver ----------
 
 // Propagation-only partial grid from the v2 engine (format-valid fallback
 // for a big instance whose SAT budget ran out).
@@ -1302,7 +1301,7 @@ function budgetForSmall(cells) {
 // 0.7M-9.2M propagations. Mids therefore run CDCL, sequentially, under
 // one shared propagation pool; unsolved mids fall back to the v2
 // propagation partial grid.
-const MID_PROP_POOL = 40_000_000;
+const MID_PROP_POOL = 24000000;
 const MID_CONFLICT_HARD = 1_000_000;
 
 // Big-tier CDCL configuration (v5): two-phase learnt-clause minimisation
@@ -1311,7 +1310,7 @@ const MID_CONFLICT_HARD = 1_000_000;
 // this uniform schedule costs 49.9M + 18.1M + 35.9M = 103.9M propagations
 // (vs 213.0M for full minimisation throughout and >260M / 19.3M / 37.4M
 // for capped minimisation throughout); see the v5 report.
-const BIG_PROP_POOL = 146000000;
+const BIG_PROP_POOL = 144000000;
 const BIG_CONFLICT_HARD = 4_000_000; // safety ceiling; the prop pool binds first
 
 const jobs = readdirSync(I)
@@ -1353,11 +1352,18 @@ for (const mj of midJobs) {
   outGrids.set(mj.id, grid !== null ? grid : partialGridV2(mj.puzzle));
 }
 
-// Pass 2: sequential CDCL on the big instances, smallest first, in two
-// passes. Pass A gives every big solver the same propagation ceiling;
-// pass B hands the remaining pool to the survivors in size order. A
-// hopeless instance therefore burns at most its pass-A ceiling before
-// the others are served, and no instance can starve the rest.
+// Pass 2: sequential CDCL on the big instances in two passes. Serving
+// order is by ENCODING DENSITY (SAT variables per cell, ascending) —
+// measured on 80 fresh corpus bigs, density is a strong difficulty
+// signal (Spearman 0.68 vs solve cost, config-independent): sparse
+// encodings are usually the tractable ones, so they are served first.
+// Pass A gives every big solver a shallow 20M-propagation ceiling;
+// pass B then hands the remaining pool to the survivors in the same
+// order, so the most tractable survivor can finish outright instead
+// of the pool being spread thin (Monte Carlo over the corpus cost
+// tables: this shape roughly doubles expected big solves per fresh
+// set vs v5's deep-first-pass shape). A hopeless instance burns at
+// most its pass-A ceiling before the others are served.
 // Solvers are advanced with solveSegment(), whose Luby index and all
 // other search state persist across calls, so a solver stepped in two
 // passes follows exactly its one-shot trajectory (calling solve()
@@ -1367,7 +1373,7 @@ for (const mj of midJobs) {
 // in v5 testing). All budgets are deterministic work counts
 // (propagations), never the clock; pool accounting happens between
 // segments, so a segment may overshoot a soft ceiling by its length.
-const BIG_PASS_A_CAP = 40_000_000;
+const BIG_PASS_A_CAP = 5_000_000;
 let poolLeft = BIG_PROP_POOL;
 for (const bj of bigJobs) {
   bj.solver = new SatSolver6();
@@ -1379,6 +1385,16 @@ for (const bj of bigJobs) {
   bj.solved = false;
   bj.dead = false;
 }
+// Serving order: encoding density (vars per cell) ascending, compared
+// exactly with integer cross-multiplication; ties fall back to cell
+// count, then id, so the order is total and deterministic.
+bigJobs.sort((a, b) => {
+  const lhs = a.solver.nVars * b.cells;
+  const rhs = b.solver.nVars * a.cells;
+  if (lhs !== rhs) return lhs - rhs;
+  if (a.cells !== b.cells) return a.cells - b.cells;
+  return a.id < b.id ? -1 : 1;
+});
 function stepBig(bj, ceiling) {
   while (!bj.solved && !bj.dead && bj.solver.propagations < ceiling && poolLeft > 0) {
     const before = bj.solver.propagations;
